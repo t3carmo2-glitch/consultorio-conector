@@ -3,7 +3,7 @@
    no horário certo, as mensagens que o app do Consultório deixou programadas (lembretes, confirmações,
    retornos, aniversários). Tudo fica neste computador: a sessão do WhatsApp e a fila de mensagens.
    Só aceita pedidos do site do Consultório (confere a origem) e só escuta no próprio computador (127.0.0.1). */
-import makeWASocket, { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, Browsers, normalizeMessageContent, isJidGroup } from 'baileys';
+import makeWASocket, { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, Browsers, normalizeMessageContent, isJidGroup, downloadMediaMessage, BufferJSON } from 'baileys';
 import QRCode from 'qrcode';
 import pino from 'pino';
 import http from 'node:http';
@@ -13,13 +13,14 @@ import os from 'node:os';
 import { spawn } from 'node:child_process';
 
 (async () => {
-const VERSAO = '1.1.0';
+const VERSAO = '1.2.0';
 const PORTA = 47123;
 const DEV = process.argv.includes('--dev');
 const DIR = process.env.CONECTOR_DIR || path.join(process.env.LOCALAPPDATA || os.homedir(), 'ConsultorioPsiConector');
 const AUTH = path.join(DIR, 'sessao');
 const FILA = path.join(DIR, 'fila.json');
 const LOG = path.join(DIR, 'registro.txt');
+const MIDIA = path.join(DIR, 'midia');
 const ORIGENS = ['https://consultoriopsi-1gc.pages.dev'];
 const LIMITE_DIA = 60;            // no máximo 60 mensagens por dia
 const JANELA = [8 * 60, 20 * 60 + 30]; // só envia entre 8h00 e 20h30
@@ -66,11 +67,18 @@ const grava = () => { try { fs.writeFileSync(FILA + '.tmp', JSON.stringify(F)); 
 let gravaT = null; const gravaDepois = () => { clearTimeout(gravaT); gravaT = setTimeout(grava, 1500) };
 function limpaVelhos() { const lim = Date.now() - 40 * 864e5; for (const [id, em] of Object.entries(F.enviados)) if (Date.parse(em) < lim) delete F.enviados[id]; F.feitos = F.feitos.slice(-300) }
 
-/* ---------- conversas com os pacientes ----------
-   Guarda só as conversas com números que estão no cadastro de pacientes (o app manda a lista).
-   Conversas pessoais não são guardadas. Fica tudo neste computador. */
+/* ---------- conversas ----------
+   Guarda as conversas individuais (sem grupos) só neste computador, como o WhatsApp do computador faz.
+   O app só consegue ver e responder as conversas com números do cadastro de pacientes (o app manda a lista).
+   Ao conectar pelo QR Code, o WhatsApp manda as conversas recentes (histórico). */
+const LIM_MSGS = 60, LIM_CHATS = 800;
+const lidPn = {};
 const chave = n => { n = String(n || '').replace(/\D/g, ''); return n.length >= 10 ? n.slice(2, 4) + n.slice(-8) : '' }; // DDD + 8 últimos (resolve o 9º dígito)
 const ehPaciente = n => { const k = chave(n.startsWith('55') ? n : '55' + n); return k && F.pac.includes(k) };
+function midiaDe(m) { const c = normalizeMessageContent(m.message); if (!c) return null;
+  if (c.imageMessage) return ['imagem', c.imageMessage.mimetype || 'image/jpeg']; if (c.stickerMessage) return ['imagem', c.stickerMessage.mimetype || 'image/webp'];
+  if (c.audioMessage) return ['audio', c.audioMessage.mimetype || 'audio/ogg']; if (c.videoMessage) return ['video', c.videoMessage.mimetype || 'video/mp4'];
+  if (c.documentMessage) return ['documento', c.documentMessage.mimetype || 'application/octet-stream', c.documentMessage.fileName || 'documento']; return null }
 function textoDe(m) { const c = normalizeMessageContent(m.message); if (!c) return null;
   if (c.conversation) return c.conversation; if (c.extendedTextMessage?.text) return c.extendedTextMessage.text;
   if (c.imageMessage) return '📷 Foto' + (c.imageMessage.caption ? ': ' + c.imageMessage.caption : ''); if (c.videoMessage) return '🎬 Vídeo' + (c.videoMessage.caption ? ': ' + c.videoMessage.caption : '');
@@ -79,29 +87,40 @@ function textoDe(m) { const c = normalizeMessageContent(m.message); if (!c) retu
   return null }
 async function numeroDe(key) { const j = key.remoteJid || ''; if (!j || isJidGroup(j) || j.endsWith('@broadcast') || j.endsWith('@newsletter')) return null;
   let pn = j.endsWith('@s.whatsapp.net') ? j : (key.remoteJidAlt && key.remoteJidAlt.endsWith('@s.whatsapp.net') ? key.remoteJidAlt : null);
-  if (!pn && j.endsWith('@lid')) { try { pn = await sock.signalRepository?.lidMapping?.getPNForLID(j) } catch (e) {} }
+  if (!pn && j.endsWith('@lid')) { pn = lidPn[j] || null; if (!pn) { try { pn = await sock.signalRepository?.lidMapping?.getPNForLID(j) } catch (e) {} } }
   return pn ? pn.split('@')[0].split(':')[0] : null }
-function guardaMsg(n, de, txt, em, key, nome) { const k = chave(n); if (!k) return; const c = F.chats[k] ??= { ph: n, nome: '', msgs: [], nl: 0, ult: 0 };
+function guardaMsg(n, de, txt, em, key, nome, o = {}) { const k = chave(n); if (!k) return; const c = F.chats[k] ??= { ph: n, nome: '', msgs: [], nl: 0, ult: 0 };
   if (key?.id && c.msgs.some(x => x.id === key.id)) return;
   c.ph = n; if (nome && de === 'ele') c.nome = nome;
-  c.msgs.push({ id: key?.id || 'e' + Date.now(), de, txt: String(txt).slice(0, 4000), em, k: key ? { remoteJid: key.remoteJid, id: key.id, fromMe: !!key.fromMe } : null });
-  c.msgs = c.msgs.slice(-80); c.ult = em; if (de === 'ele') c.nl++; else c.nl = 0;
-  const ks = Object.keys(F.chats); if (ks.length > 400) ks.sort((a, b) => F.chats[a].ult - F.chats[b].ult).slice(0, ks.length - 400).forEach(x => delete F.chats[x]);
+  const x = { id: key?.id || 'e' + Date.now(), de, txt: String(txt).slice(0, 4000), em, k: key ? { remoteJid: key.remoteJid, id: key.id, fromMe: !!key.fromMe } : null };
+  if (o.midia) { x.m = o.midia[0]; x.mt = o.midia[1]; if (o.midia[2]) x.fn = o.midia[2]; if (o.raw) x.raw = JSON.stringify(o.raw, BufferJSON.replacer) }
+  c.msgs.push(x);
+  if (c.msgs.length > 1 && c.msgs[c.msgs.length - 2].em > em) c.msgs.sort((a, b) => a.em - b.em);
+  c.msgs = c.msgs.slice(-LIM_MSGS); c.ult = Math.max(c.ult || 0, em);
+  if (!o.historico) { if (de === 'ele') c.nl++; else c.nl = 0 }
+  const ks = Object.keys(F.chats); if (ks.length > LIM_CHATS) ks.sort((a, b) => F.chats[a].ult - F.chats[b].ult).slice(0, ks.length - LIM_CHATS).forEach(x => delete F.chats[x]);
   gravaDepois() }
-async function recebe({ messages }) { for (const m of messages || []) { try {
-  if (!m.message || m.key?.remoteJid === 'status@broadcast') continue; const txt = textoDe(m); if (!txt) continue;
-  const n = await numeroDe(m.key); if (!n || !ehPaciente(n)) continue;
-  const em = (Number(m.messageTimestamp) || Date.now() / 1000) * 1000;
-  guardaMsg(n, m.key.fromMe ? 'eu' : 'ele', txt, em, m.key, m.pushName) } catch (e) { log('erro ao ler mensagem', e.message) } } }
+async function registra(m, historico) {
+  if (!m.message || m.key?.remoteJid === 'status@broadcast') return; const txt = textoDe(m); if (!txt) return;
+  const n = await numeroDe(m.key); if (!n) return;
+  const em = (Number(m.messageTimestamp?.low ?? m.messageTimestamp) || Date.now() / 1000) * 1000, md = midiaDe(m);
+  guardaMsg(n, m.key.fromMe ? 'eu' : 'ele', txt, em, m.key, m.pushName, { historico, midia: md, raw: md ? { key: m.key, message: m.message } : null }) }
+async function recebe({ messages, type }) { for (const m of messages || []) { try { await registra(m, type !== 'notify') } catch (e) { log('erro ao ler mensagem', e.message) } } }
+async function historico({ chats, messages, lidPnMappings }) {
+  for (const x of lidPnMappings || []) if (x?.lid && x?.pn) lidPn[x.lid] = x.pn.includes('@') ? x.pn : x.pn + '@s.whatsapp.net';
+  let n = 0; for (const m of messages || []) { try { await registra(m, true); n++ } catch (e) {} }
+  for (const c of chats || []) { try { if (!c.unreadCount || c.unreadCount < 1) continue; const ph = await numeroDe({ remoteJid: c.id }); const ch = ph && F.chats[chave(ph)]; if (ch) ch.nl = Math.min(c.unreadCount, ch.msgs.filter(m => m.de === 'ele').length) } catch (e) {} }
+  if (n) log('histórico recebido:', n, 'mensagens'); gravaDepois() }
 
 /* ---------- WhatsApp ---------- */
 let sock = null, estado = 'iniciando', qr = null, eu = null, tentativas = 0;
 async function ligar() {
   const { state, saveCreds } = await useMultiFileAuthState(AUTH);
   let version; try { version = (await fetchLatestBaileysVersion()).version } catch (e) {}
-  sock = makeWASocket({ auth: state, version, browser: Browsers.windows('Consultorio Psi'), logger: pino({ level: 'silent' }), markOnlineOnConnect: false, syncFullHistory: false, shouldSyncHistoryMessage: () => false });
+  sock = makeWASocket({ auth: state, version, browser: Browsers.windows('Consultorio Psi'), logger: pino({ level: 'silent' }), markOnlineOnConnect: false, syncFullHistory: true });
   sock.ev.on('creds.update', saveCreds);
   sock.ev.on('messages.upsert', u => recebe(u));
+  sock.ev.on('messaging-history.set', h => historico(h).catch(e => log('erro no histórico', e.message)));
   sock.ev.on('connection.update', async u => {
     if (u.qr) { estado = 'qr'; qr = await QRCode.toDataURL(u.qr, { margin: 1, width: 300 }) }
     if (u.connection === 'open') { estado = 'conectado'; qr = null; tentativas = 0; eu = { numero: (sock.user?.id || '').split(':')[0].split('@')[0], nome: sock.user?.name || '' }; log('WhatsApp conectado', eu.numero) }
@@ -177,7 +196,18 @@ const srv = http.createServer(async (req, res) => {
     }
     if (url.pathname === '/conversa' && req.method === 'GET') {
       const c = F.chats[chave(url.searchParams.get('ph'))];
-      return manda(200, { ph: c?.ph || null, nome: c?.nome || '', msgs: (c?.msgs || []).map(m => ({ id: m.id, de: m.de, txt: m.txt, em: m.em })) });
+      return manda(200, { ph: c?.ph || null, nome: c?.nome || '', msgs: (c?.msgs || []).map(m => ({ id: m.id, de: m.de, txt: m.txt, em: m.em, m: m.m || null, fn: m.fn || null })) });
+    }
+    if (url.pathname === '/midia' && req.method === 'GET') {
+      const n = url.searchParams.get('ph'), id = String(url.searchParams.get('id') || ''), c = F.chats[chave(n)];
+      if (!c || !ehPaciente(c.ph)) return manda(403, { erro: 'nao_e_paciente' });
+      const m = c.msgs.find(x => x.id === id && x.raw); if (!m) return manda(404, { erro: 'sem_midia' });
+      const arq = path.join(MIDIA, id.replace(/[^\w-]/g, '_'));
+      let buf = null; try { buf = fs.readFileSync(arq) } catch (e) {}
+      if (!buf) { if (estado !== 'conectado') return manda(409, { erro: 'nao_conectado' });
+        buf = await downloadMediaMessage(JSON.parse(m.raw, BufferJSON.reviver), 'buffer', {}, { logger: pino({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage });
+        try { fs.mkdirSync(MIDIA, { recursive: true }); fs.writeFileSync(arq, buf) } catch (e) {} }
+      res.writeHead(200, { ...cab, 'Content-Type': m.mt || 'application/octet-stream', 'Content-Length': buf.length, 'Cache-Control': 'private, max-age=86400' }); return res.end(buf);
     }
     if (url.pathname === '/lidas' && req.method === 'POST') {
       const b = await corpo(req), c = F.chats[chave(b.ph)];
@@ -204,14 +234,14 @@ const srv = http.createServer(async (req, res) => {
     if (url.pathname === '/sair' && req.method === 'POST') {
       try { await sock?.logout() } catch (e) {}
       try { fs.rmSync(AUTH, { recursive: true, force: true }) } catch (e) {}
-      F.itens = {}; F.chats = {}; grava(); estado = 'desconectado'; eu = null; qr = null;
+      F.itens = {}; F.chats = {}; grava(); try { fs.rmSync(MIDIA, { recursive: true, force: true }) } catch (e) {} estado = 'desconectado'; eu = null; qr = null;
       setTimeout(() => ligar().catch(e => log('erro ao ligar', e.message)), 1500);
       return manda(200, { ok: true });
     }
     if (url.pathname === '/desinstalar' && req.method === 'POST') {
       try { await sock?.logout() } catch (e) {}
       try { fs.unlinkSync(STARTUP) } catch (e) {}
-      try { fs.rmSync(AUTH, { recursive: true, force: true }); fs.rmSync(FILA, { force: true }) } catch (e) {}
+      try { fs.rmSync(AUTH, { recursive: true, force: true }); fs.rmSync(FILA, { force: true }); fs.rmSync(MIDIA, { recursive: true, force: true }) } catch (e) {}
       manda(200, { ok: true }); log('conector removido pelo app'); setTimeout(() => process.exit(0), 500); return;
     }
     manda(404, { erro: 'nao_encontrado' });

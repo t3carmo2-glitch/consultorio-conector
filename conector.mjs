@@ -13,10 +13,12 @@ import os from 'node:os';
 import { spawn } from 'node:child_process';
 
 (async () => {
-const VERSAO = '1.2.0';
+const VERSAO = '1.3.0';
 const PORTA = 47123;
 const DEV = process.argv.includes('--dev');
-const DIR = process.env.CONECTOR_DIR || path.join(process.env.LOCALAPPDATA || os.homedir(), 'ConsultorioPsiConector');
+const MAC = process.platform === 'darwin';
+const DIR = process.env.CONECTOR_DIR || (MAC ? path.join(os.homedir(), 'Library', 'Application Support', 'ConsultorioPsiConector') : path.join(process.env.LOCALAPPDATA || os.homedir(), 'ConsultorioPsiConector'));
+const PLIST = path.join(os.homedir(), 'Library', 'LaunchAgents', 'br.com.consultoriopsi.conector.plist'); // Mac: liga sozinho (o instalar-mac.sh cria)
 const AUTH = path.join(DIR, 'sessao');
 const FILA = path.join(DIR, 'fila.json');
 const LOG = path.join(DIR, 'registro.txt');
@@ -38,7 +40,7 @@ const STARTUP = path.join(process.env.APPDATA || '', 'Microsoft', 'Windows', 'St
 function vbs(alvo) { return `Set s = CreateObject("WScript.Shell")\r\ns.Run """${alvo}""", 0, False\r\n` }
 async function ligadoJa() { try { const r = await fetch(`http://127.0.0.1:${PORTA}/ping`); return r.ok } catch (e) { return false } }
 if (process.argv.includes('--desinstalar')) {
-  try { fs.unlinkSync(STARTUP) } catch (e) {}
+  try { fs.unlinkSync(MAC ? PLIST : STARTUP) } catch (e) {}
   console.log('\n  Conector removido da inicializacao do Windows.\n  Para apagar de vez, apague a pasta:\n  ' + DIR + '\n'); await sleep(8000); process.exit(0);
 }
 if (EH_PROGRAMA && path.resolve(EXE).toLowerCase() !== path.resolve(INSTALADO).toLowerCase()) {
@@ -240,9 +242,10 @@ const srv = http.createServer(async (req, res) => {
     }
     if (url.pathname === '/desinstalar' && req.method === 'POST') {
       try { await sock?.logout() } catch (e) {}
-      try { fs.unlinkSync(STARTUP) } catch (e) {}
+      try { fs.unlinkSync(MAC ? PLIST : STARTUP) } catch (e) {}
       try { fs.rmSync(AUTH, { recursive: true, force: true }); fs.rmSync(FILA, { force: true }); fs.rmSync(MIDIA, { recursive: true, force: true }) } catch (e) {}
-      manda(200, { ok: true }); log('conector removido pelo app'); setTimeout(() => process.exit(0), 500); return;
+      manda(200, { ok: true }); log('conector removido pelo app');
+      setTimeout(() => { if (MAC && !process.env.CONECTOR_DIR) { try { fs.rmSync(DIR, { recursive: true, force: true }) } catch (e) {} } process.exit(0) }, 500); return;
     }
     manda(404, { erro: 'nao_encontrado' });
   } catch (e) { log('erro', url.pathname, e.message); manda(500, { erro: 'falha', msg: e.message }) }

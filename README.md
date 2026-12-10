@@ -17,3 +17,13 @@ Usa uma ligação **não oficial** com o WhatsApp (biblioteca [Baileys](https://
 npm install
 node build.mjs --exe
 ```
+
+## Mac
+
+No Terminal do Mac (sem senha de administrador):
+
+```
+curl -fsSL https://github.com/t3carmo2-glitch/consultorio-conector/releases/latest/download/instalar-mac.sh | bash
+```
+
+Para remover: o mesmo comando com `| bash -s -- remover` no fim.
